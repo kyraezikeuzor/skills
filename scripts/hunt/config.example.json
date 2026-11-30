@@ -1,0 +1,17 @@
+{
+  "term": {"season": "summer", "year": 2027},
+  "locations": ["NY", "CA", "remote-us"],
+  "focus": ["swe", "data", "health"],
+  "student": {
+    "degree": "bachelor",
+    "graduation": "2029-05",
+    "standing_during_term": "rising junior",
+    "us_citizen": null
+  },
+  "notion": {
+    "database_url": "https://app.notion.com/p/<database id>",
+    "data_source": "collection://<data source id>",
+    "template_id": "<default page template id>"
+  },
+  "dc_lookback_days": 21
+}

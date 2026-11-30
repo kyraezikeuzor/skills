@@ -1,0 +1,3 @@
+{"term": {"season": "summer", "year": 2027}, "locations": ["NY", "CA", "remote-us"], "focus": ["swe", "data", "health"],
+ "student": {"degree": "bachelor", "graduation": "2029-05", "standing_during_term": "rising junior", "us_citizen": null},
+ "notion": {"data_source": "collection://fixture"}, "dc_lookback_days": 21}
