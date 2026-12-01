@@ -285,6 +285,22 @@ class PlanAndReport(unittest.TestCase):
         e = plan["entries"][0]
         self.assertEqual((e["decision"], e["action"]), ("review", "create"))
         self.assertTrue(any("2028" in r for r in e["reasons"]))
+        coin["questions"] = [{"text": "What is your availability for Summer 2027? This is a full-time internship at 40 hours per week.",
+                              "type": "text", "choices": [], "required": True, "limit": None}]
+        _, plan = run.plan([coin], TRACKER, run_id="q2")
+        self.assertEqual(plan["entries"][0]["decision"], "qualified")
+
+    def test_judgment_reasons_from_verification(self):
+        run = Run()
+        coin = verified(self.by[("Coinbase", "Security Engineer Intern")])
+        _, plan = run.plan([{**coin, "review_reasons": ["role is accounting-focused"]}], TRACKER, run_id="j")
+        self.assertEqual(plan["entries"][0]["decision"], "review")
+        _, plan = run.plan([{**coin, "skip_reasons": ["requires security clearance"]}], TRACKER, run_id="k")
+        self.assertEqual(plan["entries"][0]["decision"], "skip")
+
+    def test_louisiana_is_not_los_angeles(self):
+        self.assertEqual(hunt.location_status("USA LA Bossier City", CFG["locations"]), "mismatch")
+        self.assertEqual(hunt.location_status("LA", CFG["locations"]), "match")
 
     def test_unverified_new_listing_is_not_saved(self):
         run = Run()

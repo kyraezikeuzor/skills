@@ -16,6 +16,7 @@ Commands (all JSON in, JSON out):
   eligibility [--config C] FILE|-             classify posting text: term and degree/graduation rules
   plan       --config C --tracker T --verified V [--ledger L] [--save-only] --run-id R
   ledger     creating|created|seen ...        record progress so retries stay idempotent
+  posting    --candidates C --out DIR [--limit N] [--source simplify]   read postings via ATS APIs
   report     --plan P [--ledger L] [--tracker T] [--save-only]   summary + structured results
 """
 import argparse
@@ -284,7 +285,7 @@ def extract_dc(issue):
 # ---------------------------------------------------------------- prefilter
 LOC_PATTERNS = {
     "NY": r"\bNYC\b|New York|\bNY\b|Brooklyn|Manhattan",
-    "CA": r"\bCA\b|California|\bSF\b|San Francisco|\bLA\b|Los Angeles|San Jose|Santa Clara|Sunnyvale|Mountain View|Palo Alto|Menlo Park|Cupertino|San Diego|Irvine|Oakland|Berkeley|Redwood City|San Mateo|Foster City|South San Francisco|Pasadena|Santa Monica|Emeryville",
+    "CA": r"\bCA\b|California|\bSF\b|San Francisco|(?<!USA )(?<!US )\bLA\b(?!\s+[A-Z][a-z]+ City)|Los Angeles|San Jose|Santa Clara|Sunnyvale|Mountain View|Palo Alto|Menlo Park|Cupertino|San Diego|Irvine|Oakland|Berkeley|Redwood City|San Mateo|Foster City|South San Francisco|Pasadena|Santa Monica|Emeryville",
     "remote-us": r"Remote(?! in Canada)(?! - Canada)|Remote in USA|United States - Remote|US Remote",
 }
 
@@ -297,8 +298,9 @@ def location_status(text, wanted, freeform=False):
         return "match"
     if freeform and not re.search(r"\b(?:in|based in|located in|on-site in|onsite in|hybrid in|remote in|at their)\s+(?:the\s+)?[A-Z][a-z]", text):
         return "missing"
-    if re.search(r"\b(?:United States|U\.S\.|US|USA)\b(?![- ]?(?:only|citizen))", text) and not re.search(r",", text):
-        return "missing"
+    us = r"\b(?:United States(?: of America)?|U\.S\.A?\.?|USA|US)\b"
+    if re.search(us, text) and not re.sub(us + r"|[\s,;/()-]|remote|anywhere|in the", "", text, flags=re.I):
+        return "missing"  # only says "US"; the posting must say where
     return "mismatch"
 
 
@@ -555,7 +557,7 @@ def decide(v, cfg):
     grad_year = int(cfg["student"]["graduation"][:4])
     for q in v.get("questions") or []:
         qt = q.get("text", "")
-        if re.search(r"graduat|full[- ]time|start(?:ing)? date|class of|expected", qt, re.I):
+        if re.search(r"graduat|class of|full[- ]time (?:role|position|employment|job|offer|opportunit)|expected (?:graduation|to graduate)", qt, re.I):
             early = [y for y in map(int, re.findall(r"\b(20\d\d)\b", qt)) if y < grad_year]
             if early:
                 review.append(f"application question implies graduating by {min(early)}: \"{qt[:120]}\"")
@@ -563,6 +565,9 @@ def decide(v, cfg):
         review.append("requires U.S. citizenship; citizenship not set in config")
     if not v.get("focus"):
         skip.append("outside focus")
+    skip += v.get("skip_reasons") or []      # judgment calls recorded during verification
+    review += v.get("review_reasons") or []
+    skip, review = list(dict.fromkeys(skip)), list(dict.fromkeys(review))
     if skip:
         return "skip", skip
     if review:
@@ -662,6 +667,148 @@ def report(plan, ledger, tracker_rows, save_only):
     if pending:
         lines.append(f"- {len(pending)} rows were planned but not saved yet; rerun to finish.")
     return results, "\n".join(lines)
+
+
+# ------------------------------------------------------------ posting fetch
+def http_json(url, data=None):
+    args = ["curl", "-sSL", "--max-time", "40", "-A", "Mozilla/5.0 (Macintosh)", "-w", "\n%{http_code}"]
+    if data is not None:
+        args += ["-H", "Content-Type: application/json", "--data-binary", json.dumps(data)]
+    r = subprocess.run(args + [url], capture_output=True, text=True)
+    body, _, code = r.stdout.rpartition("\n")
+    try:
+        return int(code or 0), json.loads(body) if body.strip().startswith(("{", "[")) else body
+    except ValueError:
+        return int(code or 0), body
+
+
+def html_text(h):
+    h = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", h or "", flags=re.S | re.I)
+    h = re.sub(r"<br\s*/?>|</p>|</li>|</div>|</h\d>", "\n", h, flags=re.I)
+    t = html.unescape(re.sub(r"<[^>]+>", " ", h))
+    return "\n".join(" ".join(line.split()) for line in t.splitlines() if line.strip())
+
+
+def fetch_posting(url):
+    """Read a posting through the ATS's public API when there is one.
+    Returns {ats, status, open, title, location, text, questions, questions_note, posting_url}."""
+    info = canon(url)
+    ats, emp, req, can = info["ats"], info["employer"], info["req_id"], info["canonical"]
+    out = {"url": url, "canonical": can, "ats": ats, "employer": emp, "req_id": req, "status": None, "open": "unknown",
+           "title": None, "location": None, "text": "", "questions": None, "questions_note": None, "posting_url": can}
+    u = urllib.parse.urlsplit(url)
+    try:
+        if ats == "greenhouse" or "gh_jid=" in url:
+            org = emp
+            m = re.search(r"greenhouse\.io/(?:embed/job_app\?for=)?([^/?&]+)", url)
+            if m and "greenhouse.io" in u.netloc:
+                org = m.group(1)
+            code, d = http_json(f"https://boards-api.greenhouse.io/v1/boards/{org}/jobs/{req}?questions=true")
+            out["status"] = code
+            if code == 200 and isinstance(d, dict):
+                out.update(open="open", title=d.get("title"), location=(d.get("location") or {}).get("name"),
+                           text=html_text(html.unescape(d.get("content", ""))),
+                           posting_url=f"https://job-boards.greenhouse.io/{org}/jobs/{req}")
+                qs = []
+                for q in d.get("questions", []):
+                    f = q["fields"][0]
+                    if f["name"] in ("first_name", "last_name", "preferred_name", "email", "phone", "resume", "resume_text",
+                                     "cover_letter", "cover_letter_text") or re.search(r"linkedin|website|github|portfolio", q["label"], re.I):
+                        continue
+                    qs.append({"text": " ".join(q["label"].split()), "type": f["type"], "required": q["required"],
+                               "choices": [v["label"] for v in f.get("values", [])], "limit": None})
+                out["questions"], out["questions_note"] = qs, "full form read from the Greenhouse job board API"
+            elif code == 404:
+                out["open"] = "closed?"
+        elif ats == "lever":
+            code, d = http_json(f"https://api.lever.co/v0/postings/{emp}/{req}")
+            out["status"] = code
+            if code == 200 and isinstance(d, dict):
+                cat = d.get("categories") or {}
+                lists = "\n".join(f"{l.get('text')}\n{html_text(l.get('content'))}" for l in d.get("lists", []))
+                out.update(open="open", title=d.get("text"), location=cat.get("location"),
+                           text="\n".join([cat.get("commitment") or "", d.get("descriptionPlain") or "", lists, d.get("additionalPlain") or ""]),
+                           posting_url=d.get("hostedUrl") or can)
+                out["questions_note"] = "Lever form not exposed by the API; open the /apply page to read custom questions"
+            elif code == 404:
+                out["open"] = "closed?"
+        elif ats == "ashby":
+            code, d = http_json(f"https://api.ashbyhq.com/posting-api/job-board/{emp}?includeCompensation=true")
+            out["status"] = code
+            job = next((j for j in (d.get("jobs", []) if isinstance(d, dict) else []) if j.get("id") == req), None)
+            if job:
+                out.update(open="open", title=job.get("title"), location=job.get("location"),
+                           text=f"Workplace: {job.get('workplaceType')}. Employment: {job.get('employmentType')}.\n" + (job.get("descriptionPlain") or ""),
+                           posting_url=job.get("jobUrl") or can)
+                out["questions_note"] = "Ashby form needs the browser (/application page)"
+            elif code == 200:
+                out["open"] = "closed?"
+        elif ats == "workday":
+            m = re.match(r"https://([^/]+)/(?:[a-z]{2}-[A-Z]{2}/)?([^/]+)/(job/.+?)(?:/apply.*)?$", can.split("?")[0])
+            if m:
+                host, site, path = m.groups()
+                tenant = host.split(".")[0]
+                code, d = http_json(f"https://{host}/wday/cxs/{tenant}/{site}/{path}")
+                out["status"] = code
+                if code == 200 and isinstance(d, dict) and d.get("jobPostingInfo"):
+                    j = d["jobPostingInfo"]
+                    extra = ", ".join(j.get("additionalLocations") or [])
+                    out.update(open="open" if j.get("canApply", True) else "closed", title=j.get("title"),
+                               location=j.get("location") + (f"; also {extra}" if extra else ""),
+                               text=f"Time type: {j.get('timeType')}. Start: {j.get('startDate')}. Posted: {j.get('postedOn')}. Req: {j.get('jobReqId')}.\n" + html_text(j.get("jobDescription")),
+                               req_id=j.get("jobReqId") or req)
+                    out["questions_note"] = "Workday application requires signing in or creating an account before questions appear"
+                elif code in (404, 410) or (isinstance(d, dict) and not d.get("jobPostingInfo")):
+                    out["open"] = "closed?"
+        elif ats == "smartrecruiters":
+            code, d = http_json(f"https://api.smartrecruiters.com/v1/companies/{emp}/postings/{req}")
+            out["status"] = code
+            if code == 200 and isinstance(d, dict):
+                sec = (d.get("jobAd") or {}).get("sections") or {}
+                loc = d.get("location") or {}
+                out.update(open="open", title=d.get("name"), location=", ".join(x for x in (loc.get("city"), loc.get("region"), "remote" if loc.get("remote") else None) if x),
+                           text="\n".join(html_text((v or {}).get("text")) for v in sec.values()))
+                out["questions_note"] = "SmartRecruiters form needs the browser"
+            elif code == 404:
+                out["open"] = "closed?"
+        if not out["text"]:
+            code, body = http_json(url)
+            out["status"] = out["status"] or code
+            if isinstance(body, str):
+                t = html_text(body)
+                out["text"] = t[:20000]
+                m = re.search(r"<title>(.*?)</title>", body, re.S | re.I)
+                out["title"] = out["title"] or (html.unescape(m.group(1)).strip() if m else None)
+                if re.search(r"no longer (accepting|available)|position (has been )?filled|job (is )?(closed|expired)", t, re.I):
+                    out["open"] = "closed"
+                elif code == 404:
+                    out["open"] = "closed?"
+                if len(t) < 400:
+                    out["questions_note"] = "page needs JavaScript; open it in the browser"
+    except Exception as e:  # keep batches going
+        out["error"] = f"{type(e).__name__}: {e}"
+    return out
+
+
+def cmd_posting(a):
+    os.makedirs(a.out, exist_ok=True)
+    cands = load_json(a.candidates)
+    picked = [c for c in cands if c["match"]["kind"] in ("none", "ledger-pending")]
+    if a.source:
+        picked = [c for c in picked if any(a.source.lower() in s["name"].lower() for s in c["sources"])]
+    picked = picked[a.skip: a.skip + a.limit]
+    summary = []
+    for i, c in enumerate(picked, start=a.skip):
+        p = fetch_posting(c["apply_url"])
+        p["job_key"] = c["job_key"]
+        p["eligibility"] = classify(f"{p.get('title') or ''}. {p.get('location') or ''}. {p['text']}", load_config(a.config))
+        dump_json(p, os.path.join(a.out, f"posting-{i:03d}.json"))
+        summary.append({"n": i, "job_key": c["job_key"], "company": c["company"], "title": p.get("title") or c["title"],
+                        "ats": p["ats"], "http": p["status"], "open": p["open"], "location": p.get("location"),
+                        "term": p["eligibility"]["term"]["status"], "elig": p["eligibility"]["status"],
+                        "kyra_ok": p["eligibility"]["kyra_ok"], "questions": None if p["questions"] is None else len(p["questions"]),
+                        "chars": len(p["text"])})
+    dump_json(summary)
 
 
 # ---------------------------------------------------------------------- CLI
@@ -785,6 +932,8 @@ def main(argv=None):
     s = sub.add_parser("plan"); s.add_argument("--verified", required=True); s.add_argument("--tracker"); s.add_argument("--save-only", action="store_true")
     s.add_argument("--run-id", required=True); s.add_argument("--out"); s.add_argument("--locations"); s.add_argument("--focus"); s.set_defaults(fn=cmd_plan)
     s = sub.add_parser("ledger"); s.add_argument("op", choices=["creating", "created", "seen"]); s.add_argument("args", nargs="*"); s.add_argument("--plan"); s.set_defaults(fn=cmd_ledger)
+    s = sub.add_parser("posting"); s.add_argument("--candidates", required=True); s.add_argument("--out", required=True)
+    s.add_argument("--limit", type=int, default=25); s.add_argument("--skip", type=int, default=0); s.add_argument("--source"); s.set_defaults(fn=cmd_posting)
     s = sub.add_parser("report"); s.add_argument("--plan", required=True); s.add_argument("--tracker"); s.add_argument("--save-only", action="store_true"); s.add_argument("--out"); s.set_defaults(fn=cmd_report)
 
     a = p.parse_args(argv)
